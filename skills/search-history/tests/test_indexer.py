@@ -1,5 +1,5 @@
 """The indexer (daemon.HistoryIndexer): what it stores, incremental reading, the watch
-handling, and the in-place migration of a version 1 index."""
+handling, and the in-place migration of an index of version 1 or 2."""
 import collections
 import hashlib
 import json
@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 
 import util
-from util import (PDF, PNG, PROJECT, SESSION, assistant, image_block, queued, tool_result, tool_use, uid,
-                  user, write_jsonl)
+from util import (NOT_USER_INPUT, PDF, PNG, PROJECT, SESSION, assistant, image_block, notification, notified,
+                  queued, tool_result, tool_use, uid, user, write_jsonl)
 
 import daemon
 
@@ -28,13 +28,16 @@ class IndexerCase(unittest.TestCase):
         self.project.mkdir(parents=True)
         self.db_path = root / "index" / "history.db"
         self.main = self.project / f"{SESSION}.jsonl"
+        # Claude Code's temporary directory, where background tasks write their output
+        self.tmp_dir = root / "tmp" / "claude-1000"
+        self.tasks = self.tmp_dir / PROJECT / SESSION / "tasks"
         self.indexer = None
 
     def index(self):
         """Run a full sync with a fresh indexer, as after a daemon restart."""
         if self.indexer:
             self.indexer.cleanup()
-        self.indexer = daemon.HistoryIndexer(self.db_path, self.claude, host="testhost")
+        self.indexer = daemon.HistoryIndexer(self.db_path, self.claude, host="testhost", tmp_dir=self.tmp_dir)
         self.addCleanup(self.close)
         self.indexer.init_db()
         self.indexer.sync_all()
@@ -439,6 +442,140 @@ def v1_tool_input(name, tool_input):
     return json.dumps(tool_input)[:500]
 
 
+class BackgroundTasks(IndexerCase):
+    AGENT = "a1b2c3d4e5f6a7b8c"
+    USAGE = "<subagent_tokens>5000</subagent_tokens><tool_uses>7</tool_uses><duration_ms>61000</duration_ms>"
+
+    def setUp(self):
+        super().setUp()
+        self.output = self.tasks / "b1.output"
+        self.finished = notification(
+            task_id="b1", tool_use_id="t1", output_file=self.output, status="completed",
+            summary='Background command "Run the tests" completed (exit code 0)')
+        write_jsonl(self.main, [
+            user(1, "run the tests in the background", 0, origin={"kind": "human"}),
+            assistant(2, [tool_use("t1", "Bash", {"command": "make test", "run_in_background": True})], 1),
+            user(3, [tool_result("t1", "Command running in background with ID: b1.")], 1),
+            notified(4, self.finished, 2),
+            notified(5, notification(task_id="a9", tool_use_id="t2", status="failed",
+                                     summary='Agent "Review" failed: API error', note="It can be resumed.",
+                                     result="half a review\n", usage=self.USAGE), 3),
+        ])
+        # An agent's monitor: two events delivered in one text, and the end of the stream
+        self.agent_file = self.project / SESSION / "subagents" / f"agent-{self.AGENT}.jsonl"
+        events = NOT_USER_INPUT + "\n\n".join(
+            notification(task_id="m1", summary='Monitor event: "build"', event=line)
+            for line in ("compiling", "linking"))
+        write_jsonl(self.agent_file, [
+            user(20, "watch the build", 4, agent=self.AGENT),
+            assistant(21, [tool_use("t5", "Monitor", {"command": "tail -f build.log"})], 4, agent=self.AGENT),
+            user(22, events, 5, agent=self.AGENT, origin={"kind": "task-notification"}),
+            user(23, notification(task_id="m1", tool_use_id="t5", status="completed",
+                                  summary='Monitor "build" stream ended'), 6, agent=self.AGENT,
+                 origin={"kind": "task-notification"}),
+        ])
+
+    def notifications(self):
+        return [tuple(row) for row in self.indexer.db.execute(
+            "SELECT r.uuid, n.seq, n.task_id, n.tool_use_id, n.status, n.summary, n.output_file, n.usage_json "
+            "FROM task_notifications n JOIN records r ON r.id = n.record_id ORDER BY r.timestamp, n.seq")]
+
+    def test_each_notification_gets_a_row(self):
+        self.index()
+        self.assertEqual(self.notifications(), [
+            (uid(4)[:12], 0, "b1", "t1", "completed",
+             'Background command "Run the tests" completed (exit code 0)', str(self.output), None),
+            (uid(5)[:12], 0, "a9", "t2", "failed", 'Agent "Review" failed: API error', None,
+             '{"subagent_tokens": 5000, "tool_uses": 7, "duration_ms": 61000}'),
+            (uid(22)[:12], 0, "m1", None, None, 'Monitor event: "build"', None, None),
+            (uid(22)[:12], 1, "m1", None, None, 'Monitor event: "build"', None, None),
+            (uid(23)[:12], 0, "m1", "t5", "completed", 'Monitor "build" stream ended', None, None),
+        ])
+        # The text stays as Claude Code wrote it
+        text = self.one("uuid = ?", (uid(4)[:12],))
+        self.assertEqual((text["content"], text["record_type"], text["origin"]),
+                         (self.finished, "main_meta_text", "task-notification"))
+        self.assertEqual(self.one("uuid = ?", (uid(22)[:12],))["record_type"], "agent_input_text")
+
+    def test_reading_a_transcript_again_keeps_one_row_per_notification(self):
+        self.index()
+        expected = self.notifications()
+        self.index()
+        self.assertEqual(self.notifications(), expected)
+        # A rewritten transcript brings its rows up to date, the notifications with them
+        records = util.read_jsonl(self.main)
+        records[3]["attachment"]["prompt"] = self.finished.replace("exit code 0", "exit code 2").replace(
+            "<status>completed", "<status>failed")
+        write_jsonl(self.main, [{"type": "mode", "mode": "x" * 50, "sessionId": SESSION}] + records)
+        self.index()
+        changed = self.notifications()
+        self.assertEqual(len(changed), len(expected))
+        self.assertEqual(changed[0][4:6], ("failed", 'Background command "Run the tests" completed (exit code 2)'))
+        self.assertEqual(changed[1:], expected[1:])
+        self.indexer.index_jsonl(self.agent_file, force=True)
+        self.assertEqual(self.notifications(), changed)
+
+    def test_output_file_of_a_background_command_is_kept(self):
+        self.tasks.mkdir(parents=True)
+        self.output.write_text("collected 12 items\n12 passed\n")
+        (self.tasks / f"{self.AGENT}.output").symlink_to(self.agent_file)  # an agent's: its transcript
+        running = self.tasks / "b2.output"
+        running.write_text("still running")
+        (self.tasks / "notes.txt").write_text("not a task's output")
+        other = self.tmp_dir / "-home-user-other" / "99999999-2222-3333-4444-555555555555" / "tasks" / "b7.output"
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"")
+        for path in (self.output, other):
+            util.old(path)
+        self.index()
+        files = {row["tool_name"]: row for row in self.rows("record_type = 'tool_file'")}
+        self.assertEqual(set(files), {"b1.output", "b7.output"})  # no link, nothing unsettled, no other file
+        row = files["b1.output"]
+        self.assertEqual(row["content"], "b1.output (text/plain, 29 bytes)\ncollected 12 items\n12 passed\n")
+        self.assertEqual((row["source_file"], row["project_name"], row["session_id"]),
+                         (str(self.output), PROJECT, SESSION))
+        self.assertEqual((files["b7.output"]["project_name"], files["b7.output"]["session_id"]),
+                         ("-home-user-other", "99999999-2222-3333-4444-555555555555"))
+        # The notification leads to it
+        (path,) = self.indexer.db.execute(
+            "SELECT output_file FROM task_notifications WHERE task_id = 'b1'").fetchone()
+        self.assertEqual(path, row["source_file"])
+        # More output updates the row; the file's removal from the temporary directory does not touch it
+        self.output.write_text("collected 12 items\n12 passed\nand a warning\n")
+        util.old(self.output, 1800)
+        self.index()
+        self.assertIn("and a warning", self.one("tool_name = 'b1.output'")["content"])
+        self.output.unlink()
+        self.index()
+        self.assertIn("and a warning", self.one("tool_name = 'b1.output'")["content"])
+
+    def test_version_2_index_gets_its_notifications_from_the_stored_texts(self):
+        self.index()
+        expected = self.notifications()
+        self.close()
+        # As a version 2 daemon left it; one session's transcript is gone since, and one text
+        # differs from its transcript, which shows where the migration reads
+        db = sqlite3.connect(self.db_path)
+        db.executescript("DROP TABLE task_notifications; UPDATE indexed_files SET index_version = 2; "
+                         "PRAGMA user_version = 2;")
+        db.execute("UPDATE records SET content = replace(content, 'API error', 'no credit') WHERE uuid = ?",
+                   (uid(5)[:12],))
+        db.commit()
+        db.close()
+        self.agent_file.unlink()
+        db = self.index()
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+        migrated = self.notifications()
+        self.assertEqual(migrated[1][5], 'Agent "Review" failed: no credit')
+        self.assertEqual(migrated[:1] + migrated[2:], expected[:1] + expected[2:])
+        # No transcript was parsed again: what version 2 indexed counts as indexed
+        self.assertIn("no credit", self.one("uuid = ?", (uid(5)[:12],))["content"])
+        self.assertEqual({row[0] for row in db.execute("SELECT index_version FROM indexed_files")}, {3})
+        # Again: nothing changes
+        self.index()
+        self.assertEqual(self.notifications(), migrated)
+
+
 class Migration(IndexerCase):
     GONE = "77777777-2222-3333-4444-555555555555"
     AGENT = "a1b2c3"
@@ -513,7 +650,7 @@ class Migration(IndexerCase):
     def test_migration_in_place(self):
         before, body, prompt = self.build_v1()
         db = self.index()
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
         after = {r["id"]: r for r in self.rows()}
         # No row is lost and none changes its identity
         self.assertLessEqual(set(before), set(after))
@@ -539,6 +676,8 @@ class Migration(IndexerCase):
                          ("what the user asked in the lost session", "main_user_text", None))
         note = self.one("uuid = ?", (uid(41)[:12],))
         self.assertEqual((note["record_type"], note["origin"]), ("main_meta_text", "task-notification"))
+        self.assertEqual([tuple(r) for r in db.execute("SELECT record_id, task_id FROM task_notifications")],
+                         [(note["id"], "b1")])
         self.assertEqual(self.one("uuid = ?", (uid(42)[:12],))["content"],
                          f"screenshot taken\n{PLACEHOLDER}\nend")
         self.assertEqual(self.one("uuid = ?", (uid(43)[:12],))["content"], "/p/lost.py\n" + "x" * 500)
@@ -612,7 +751,7 @@ class Migration(IndexerCase):
 
     def test_interrupted_migration_is_resumed(self):
         before, body, _prompt = self.build_v1()
-        indexer = daemon.HistoryIndexer(self.db_path, self.claude, host="testhost")
+        indexer = daemon.HistoryIndexer(self.db_path, self.claude, host="testhost", tmp_dir=self.tmp_dir)
         original = indexer.sync_side_files
         indexer.sync_side_files = lambda: (_ for _ in ()).throw(KeyboardInterrupt())
         with self.assertRaises(KeyboardInterrupt):
@@ -621,7 +760,7 @@ class Migration(IndexerCase):
         indexer.db.close()
         del original
         db = self.index()
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertLessEqual(set(before), {r["id"] for r in self.rows()})
         self.assertEqual(self.one("uuid = ? AND record_type = 'main_tool_input'", (uid(2)[:12],))["content"],
                          "/p/a.py\n" + body)

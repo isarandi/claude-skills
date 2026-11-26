@@ -16,6 +16,11 @@ saved under <session>/tool-results/, subagent meta files, memory notes and plans
 of ~/.claude/file-history/. Images and other binary content are stored once each
 in the blobs table; the text holds a placeholder with the hash, type and size.
 
+Background tasks: the notifications they send into a conversation are also parsed
+into the table task_notifications (the task, the tool call that started it, how it
+ended), and the files that background commands write their output to, which are in
+Claude Code's temporary directory and nowhere else, are indexed like tool results.
+
 Transcripts and snapshots are followed with inotify on Linux (polling elsewhere,
 or when inotify_simple is missing); everything is rescanned every
 FULL_SYNC_INTERVAL seconds, which also picks up the other files.
@@ -73,7 +78,7 @@ TRUNCATED_KEEP_BYTES = 16 * 1024 * 1024
 sys.path.insert(0, str(Path(__file__).parent))
 from search_history import (CLAUDE_DIR, DB_PATH, INDEX_VERSION, TIME_FORMAT, _blob_block,  # noqa: E402
                             _path_to_project_name, _text_type, blob_placeholder, expand_record,
-                            mtime_to_utc_time, utc_index_time, utc_to_local)
+                            mtime_to_utc_time, parse_task_notifications, utc_index_time, utc_to_local)
 
 # Transcript lines that never hold anything to index and make up most of the bytes
 SKIP_PREFIX = b'{"type":"api-request'
@@ -135,6 +140,24 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_name);
 
+-- Notifications of background tasks (commands, agents, monitors): one row per
+-- <task-notification> block of a message text, which can hold several
+CREATE TABLE IF NOT EXISTS task_notifications (
+    record_id INTEGER,      -- records.id of the text
+    seq INTEGER,            -- its place among the notifications of that text, from 0
+    task_id TEXT,
+    tool_use_id TEXT,       -- the tool call that started the task
+    status TEXT,            -- completed, failed, killed, stopped; NULL: an event of a running task
+    summary TEXT,
+    output_file TEXT,       -- where the task wrote its output (indexed as tool_file, if a command's)
+    usage_json TEXT,        -- an agent's: subagent_tokens, tool_uses, duration_ms
+    PRIMARY KEY (record_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_notification_tool_use ON task_notifications(tool_use_id)
+    WHERE tool_use_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_notification_task ON task_notifications(task_id);
+CREATE INDEX IF NOT EXISTS idx_notification_status ON task_notifications(status);
+
 -- Tool outputs saved to <session>/tool-results/ that a transcript refers to
 CREATE TABLE IF NOT EXISTS persisted_outputs (
     path TEXT PRIMARY KEY,
@@ -188,6 +211,9 @@ RECORD_COLUMNS = ("uuid", "timestamp", "record_type", "tool_name", "tool_use_id"
 INSERT_RECORD = (f"INSERT OR IGNORE INTO records ({', '.join(RECORD_COLUMNS)}) "
                  f"VALUES ({', '.join('?' * len(RECORD_COLUMNS))})")
 
+# Record types whose text can be a task notification
+NOTIFICATION_TYPES = ("main_meta_text", "agent_input_text", "agent_meta_text")
+
 # Python text of an image or document block, as index versions 0 and 1 stored it
 LEGACY_BLOB_RE = re.compile(r"\{'type': '(?:image|document)', 'source': \{'type': 'base64'.*?\}\}", re.S)
 
@@ -203,6 +229,14 @@ def _local_to_utc_text(ts):
     except (TypeError, ValueError):
         return ts
     return dt.astimezone(timezone.utc).strftime(TIME_FORMAT)
+
+
+def default_tmp_dir():
+    """Claude Code's temporary directory of this user: claude-<uid> in CLAUDE_CODE_TMPDIR or /tmp.
+
+    It holds <project>/<session>/tasks/<task id>.output, the output of background tasks.
+    """
+    return Path(os.environ.get("CLAUDE_CODE_TMPDIR") or "/tmp") / f"claude-{os.getuid()}"
 
 
 def sniff_media_type(name, data):
@@ -244,9 +278,10 @@ class FileContext:
 
 
 class HistoryIndexer:
-    def __init__(self, db_path=DB_PATH, claude_dir=CLAUDE_DIR, host=None):
+    def __init__(self, db_path=DB_PATH, claude_dir=CLAUDE_DIR, host=None, tmp_dir=None):
         self.db_path = Path(db_path)
         self.claude_dir = Path(claude_dir)
+        self.tmp_dir = Path(tmp_dir) if tmp_dir else default_tmp_dir()
         self.projects_dir = self.claude_dir / "projects"
         self.plans_dir = self.claude_dir / "plans"
         self.file_history_dir = self.claude_dir / "file-history"
@@ -313,6 +348,9 @@ class HistoryIndexer:
         if version < 2:
             log("Migrating index to version 2 (full tool inputs, blobs, side files, sessions)...")
             self.migrate_to_v2()
+        if version < 3:
+            log("Migrating index to version 3 (task notifications)...")
+            self.migrate_to_v3()
 
     def migrate_to_v1(self):
         """Store timestamps in UTC instead of the daemon's local time, and drop
@@ -521,11 +559,11 @@ class HistoryIndexer:
         db.execute("UPDATE records SET host = ? WHERE host IS NULL", (self.host,))
         db.execute("UPDATE snapshots SET host = ? WHERE host IS NULL", (self.host,))
 
-        db.execute(f"PRAGMA user_version = {INDEX_VERSION}")
+        db.execute("PRAGMA user_version = 2")
         db.commit()
         log(f"  {n_blobs} rows with images in their text converted, {n_relabeled} text rows "
             f"relabeled, {n_exact} snapshots given their exact line ends ({time.time() - started:.0f} s)")
-        log(f"Migrated to version {INDEX_VERSION} in {time.time() - started:.0f} s")
+        log(f"Migrated to version 2 in {time.time() - started:.0f} s")
         # Give back the space of the dropped tables and of the base64 text. The migration
         # is complete without this: if it fails (no disk space for the copy, a reader in
         # the way), the freed pages are reused instead.
@@ -535,6 +573,44 @@ class HistoryIndexer:
             log(f"  compacted ({time.time() - started:.0f} s)")
         except sqlite3.Error as e:
             log(f"  not compacted, the file keeps its size: {e}")
+
+    def migrate_to_v3(self):
+        """Version 2 -> 3: the task notifications in the message texts get their rows in
+        task_notifications.
+
+        They are parsed from the texts that the index holds. This covers the sessions
+        whose transcripts are gone, and no transcript has to be read again: the files
+        that version 2 indexed count as indexed by version 3. The output files of
+        background tasks need no step here; the next sync indexes them like any new
+        file. Can be repeated: the version number is set at the end.
+        """
+        db = self.db
+        started = time.time()
+        db.executescript(SCHEMA)
+        db.execute("DELETE FROM task_notifications")
+        rows = db.execute(
+            f"SELECT id, content FROM records WHERE record_type IN ({','.join('?' * len(NOTIFICATION_TYPES))}) "
+            "AND origin = 'task-notification'", NOTIFICATION_TYPES).fetchall()
+        n = sum(self.put_notifications(row["id"], row["content"] or "") for row in rows)
+        db.execute("UPDATE indexed_files SET index_version = 3 WHERE index_version = 2")
+        db.execute("PRAGMA user_version = 3")
+        db.commit()
+        log(f"Migrated to version 3 in {time.time() - started:.0f} s: {n} task notifications "
+            f"in {len(rows)} texts")
+
+    def put_notifications(self, record_id, content):
+        """Store the task notifications of a text row, in place of what is stored for it.
+        Returns their number."""
+        self.db.execute("DELETE FROM task_notifications WHERE record_id = ?", (record_id,))
+        notifications = parse_task_notifications(content)
+        for seq, n in enumerate(notifications):
+            usage = n.get("usage")
+            self.db.execute(
+                "INSERT INTO task_notifications (record_id, seq, task_id, tool_use_id, status, summary, "
+                "output_file, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (record_id, seq, n.get("task_id"), n.get("tool_use_id"), n.get("status"), n.get("summary"),
+                 n.get("output_file"), json.dumps(usage) if isinstance(usage, dict) else None))
+        return len(notifications)
 
     def legacy_blobs_to_placeholders(self, content):
         """Replace image and document blocks that versions 0 and 1 stored as Python text."""
@@ -773,12 +849,19 @@ class HistoryIndexer:
                  line_start, vr["model"], int(vr["is_meta"]), vr["origin"], vr["parent_uuid"], self.host,
                  vr["input_json"], vr["result_json"], int(vr["is_error"]), *key, source_file))
             if cur.rowcount:
+                if vr["origin"] == "task-notification":
+                    row = self.db.execute(
+                        "SELECT id FROM records WHERE uuid = ? AND record_type = ? "
+                        "AND COALESCE(tool_use_id, '') = ?", key).fetchone()
+                    self.put_notifications(row["id"], vr["content"])
                 return 0
         cur = self.db.execute(INSERT_RECORD, (
             vr["uuid"], timestamp, vtype, tool_name, tool_use_id, vr["content"],
             ctx.project_name, session_id, ctx.agent_id, source_file, line_start,
             vr["model"], int(vr["is_meta"]), vr["origin"], vr["parent_uuid"], self.host,
             vr["input_json"], vr["result_json"], int(vr["is_error"])))
+        if cur.rowcount and vr["origin"] == "task-notification":
+            self.put_notifications(cur.lastrowid, vr["content"])
         return cur.rowcount
 
     def finish_session(self, ctx, new_file):
@@ -910,9 +993,10 @@ class HistoryIndexer:
         return cur.rowcount
 
     def index_tool_file(self, path, project, session, now):
-        """Index a file a tool saved under <session>/tool-results/: its text in full, or for
-        a binary file (a PDF, an image) a copy in the blobs table and a row with its name,
-        type and size. One row per file, updated if the file changes."""
+        """Index a file a tool saved under <session>/tool-results/, or the output file of a
+        background task: its text in full, or for a binary file (a PDF, an image) a copy in
+        the blobs table and a row with its name, type and size. One row per file, updated
+        if the file changes."""
         key = str(path)
         try:
             st = path.stat()
@@ -1142,9 +1226,32 @@ class HistoryIndexer:
         except OSError:
             return []
 
+    def task_outputs(self):
+        """(path, project, session) of the output files of background tasks:
+        <tmp>/<project>/<session>/tasks/<task id>.output.
+
+        Only real files: an agent's output file is a link to its transcript, which is
+        indexed as a transcript.
+        """
+        found = []
+        try:
+            tasks_dirs = sorted(self.tmp_dir.glob("*/*/tasks"))
+        except OSError:
+            return found
+        for tasks_dir in tasks_dirs:
+            try:
+                with os.scandir(tasks_dir) as entries:
+                    names = sorted(e.name for e in entries
+                                   if e.name.endswith(".output") and e.is_file(follow_symlinks=False))
+            except OSError:
+                continue
+            found += [(tasks_dir / name, tasks_dir.parents[1].name, tasks_dir.parent.name) for name in names]
+        return found
+
     def sync_side_files(self):
         """The files next to the transcripts: tool results, subagent meta files, memory
-        notes, plans, the prompt history and the paste cache."""
+        notes, plans, the prompt history and the paste cache; and the output files of
+        background tasks in Claude Code's temporary directory."""
         now = time.time()
         added = 0
         for project_dir in self.subdirs(self.projects_dir):
@@ -1171,6 +1278,9 @@ class HistoryIndexer:
                 for path in tool_files:
                     added += self.attempt(self.index_tool_file, path, project, session, now)
             self.db.commit()
+        for path, project, session in self.task_outputs():
+            added += self.attempt(self.index_tool_file, path, project, session, now)
+        self.db.commit()
         for directory, pattern, record_type in ((self.plans_dir, "*.md", "plan"),
                                                 (self.paste_cache_dir, "*", "paste")):
             try:
@@ -1356,9 +1466,13 @@ def main(argv=None):
                         help="with --ingest: the path the transcript had, or would have, under "
                              "<claude-dir>/projects/ (it names the project, the session and the agent)")
     parser.add_argument("--host", help="host name to record for what this run indexes (default: this machine's)")
+    parser.add_argument("--tmp-dir", default=str(default_tmp_dir()),
+                        help="Claude Code's temporary directory, which holds the output files of "
+                             "background tasks (default: %(default)s)")
     args = parser.parse_args(argv)
 
-    indexer = HistoryIndexer(db_path=args.db, claude_dir=args.claude_dir, host=args.host)
+    indexer = HistoryIndexer(db_path=args.db, claude_dir=args.claude_dir, host=args.host,
+                             tmp_dir=args.tmp_dir)
 
     if args.ingest or args.once:
         if args.ingest and not args.as_path:

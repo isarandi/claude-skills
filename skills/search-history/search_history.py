@@ -30,7 +30,9 @@ DB_PATH = Path(os.environ.get("CLAUDE_HISTORY_DB")
 # 2: tool inputs in full; images and other binary data in the blobs table, a placeholder
 #    in the text; messages delivered mid-turn, side files (tool results, memory, subagent
 #    meta, prompt history) and sessions indexed; snapshots keyed by session.
-INDEX_VERSION = 2
+# 3: the task notifications in the message texts parsed into the table task_notifications;
+#    the output files of background tasks indexed (as tool_file).
+INDEX_VERSION = 3
 
 # Timestamp format of the index (UTC from version 1 on) and of the output (local time)
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -53,7 +55,8 @@ AGENT_TYPES = [
 FILE_TYPES = [
     "plan",                     # ~/.claude/plans/*.md (each version)
     "memory",                   # projects/<project>/memory/** (each version)
-    "tool_file",                # <session>/tool-results/*: files saved by tools
+    "tool_file",                # <session>/tool-results/*: files saved by tools; and the output
+                                # files of background tasks (<task id>.output)
     "subagent_meta",            # <session>/subagents/agent-*.meta.json
     "prompt_history",           # ~/.claude/history.jsonl with its pasted texts
     "paste",                    # ~/.claude/paste-cache/*
@@ -62,6 +65,9 @@ ALL_TYPES = MAIN_TYPES + AGENT_TYPES + FILE_TYPES
 
 # What a message's origin can be (the --origin filter); others are stored as Claude Code names them
 ORIGINS = ["human", "agent", "coordinator", "task-notification"]
+
+# How a background task can have ended (the --status filter), as its notification states it
+TASK_STATUSES = ["completed", "failed", "killed", "stopped"]
 
 
 # -----------------------------------------------------------------------------
@@ -352,6 +358,7 @@ def search_sqlite(
     agent_id=None,
     origin=None,
     ignore_case=False,
+    status=None,
 ):
     """Search records in SQLite.
 
@@ -363,7 +370,8 @@ def search_sqlite(
     that belong to a session, a project filter also to memory notes; plans and
     the paste cache belong to neither.
     time_from/time_to are naive local datetimes; returned timestamps are local.
-    session_id and agent_id are prefixes. Returns None on an SQLite error.
+    session_id and agent_id are prefixes. status: only task notifications that
+    state it. Returns None on an SQLite error.
     """
     params = []
     conditions = []
@@ -406,6 +414,9 @@ def search_sqlite(
     if origin:
         conditions.append("origin = ?")
         params.append(origin)
+    if status:
+        conditions.append("id IN (SELECT record_id FROM task_notifications WHERE status = ?)")
+        params.append(status)
     if time_from:
         conditions.append("timestamp >= ?")
         params.append(local_to_utc_time(time_from))
@@ -454,12 +465,85 @@ def context_sqlite(db, matches, n):
     return results
 
 
+def _starting_call(db, tool_use_id):
+    """The index's row of the tool call with this id (as a search result), or None."""
+    if db is None or not tool_use_id:
+        return None
+    # "tool_use_id != ''" lets SQLite use the index on tool_use_id, which leaves the empty ones out
+    row = db.execute("SELECT * FROM records WHERE tool_use_id = ? AND tool_use_id != '' "
+                     "AND record_type IN ('main_tool_input', 'agent_tool_input') LIMIT 1",
+                     (tool_use_id,)).fetchone()
+    return _row_to_result(row) if row else None
+
+
+def _task_output(db, output_file):
+    """The index's row of a background task's output file (as a search result), or None.
+
+    Only a command's output file is indexed as a file; an agent's is its transcript.
+    """
+    if db is None or not output_file:
+        return None
+    row = db.execute("SELECT * FROM records WHERE record_type = 'tool_file' AND source_file = ? LIMIT 1",
+                     (output_file,)).fetchone()
+    return _row_to_result(row) if row else None
+
+
+def _task_of_call(db, call):
+    """What the index has of the background task that a tool call started or resumed,
+    or None if no notification names the call. call: the call's row in the index.
+
+    Returns {"task_ids", "notifications": [(the text's row, the notification), ...] oldest
+    first, "output_file", "output": the output file's row or None}.
+
+    The notifications are those that name the call, and those that name only its task
+    (a monitor's events, an agent's interim reports) from the call on. A task can have
+    several calls, as an agent that is resumed with SendMessage has: then the next of
+    them takes over from its time on. Notifications that name only the task are taken
+    from the call's session, because task ids are short.
+    """
+    call_id, since = call["tool_use_id"], call["timestamp"]
+
+    def texts(where, *args):
+        # From the notifications to their texts: CROSS JOIN keeps SQLite to this order
+        return {row["id"]: _row_to_result(row) for row in db.execute(
+            "SELECT r.* FROM task_notifications n CROSS JOIN records r ON r.id = n.record_id "
+            f"WHERE {where}", args)}
+
+    rows = texts("n.tool_use_id = ?", call_id)
+    task_ids = sorted({n["task_id"] for row in rows.values() for n in task_notifications(row)
+                       if n.get("tool_use_id") == call_id and n.get("task_id")})
+    for task_id in task_ids:
+        rows.update(texts("n.task_id = ? AND r.session_id IS ?", task_id, call["session_id"]))
+    of_the_task = [(row, n) for row in sorted(rows.values(), key=lambda r: (r["timestamp_utc"], r["id"]))
+                   for n in task_notifications(row)
+                   if n.get("tool_use_id") == call_id or n.get("task_id") in task_ids]
+    # When the next call of the same task was made (index times, UTC)
+    other_calls = {n.get("tool_use_id") for _row, n in of_the_task} - {None, call_id}
+    later = [other["timestamp_utc"] for other in (_starting_call(db, other) for other in other_calls)
+             if other and other["timestamp_utc"] > since]
+    until = min(later, default=None)
+    notifications = [
+        (row, n) for row, n in of_the_task
+        if n.get("tool_use_id") == call_id or (
+            not n.get("tool_use_id") and since <= row["timestamp_utc"]
+            and (until is None or row["timestamp_utc"] < until))]
+    if not notifications:
+        return None
+    output_file = next((n["output_file"] for _row, n in notifications if n.get("output_file")), None)
+    return {"task_ids": task_ids, "notifications": notifications, "output_file": output_file,
+            "output": _task_output(db, output_file)}
+
+
 def expand_sqlite(db, uuid_prefix, session_prefix=None, agent_prefix=None):
     """Everything the index has of one transcript record, or of one indexed file.
 
     Returns (result, candidates): result as expand_uuid() gives it plus "rows" (its
     items as search results), or None with the rows of the several records that the
     prefix matches.
+
+    A tool call that started a background task gets "task" (see _task_of_call). A
+    record that is a task notification gets "tasks": per notification the call that
+    started the task and the task's output file, as far as the index has them.
     """
     sql, params = _prefix_range("uuid", uuid_prefix[:12])
     conditions = [sql]
@@ -488,6 +572,7 @@ def expand_sqlite(db, uuid_prefix, session_prefix=None, agent_prefix=None):
         "content": None,
         "thinking": None,
         "tool_uses": [],
+        "tasks": [],
         "rows": [_row_to_result(r) for r in rows],
     }
     kinds = {r["record_type"].split("_", 1)[-1] for r in rows}
@@ -510,6 +595,10 @@ def expand_sqlite(db, uuid_prefix, session_prefix=None, agent_prefix=None):
                 "is_error": bool(output["is_error"]) if output else False})
             if output:
                 result["rows"].append(_row_to_result(output))
+            task = _task_of_call(db, row)
+            if task:
+                result["tool_uses"][-1]["task"] = task
+                result["rows"] += [r for r, _n in task["notifications"]] + [task["output"]]
         elif kind.endswith("tool_output"):
             call = db.execute(
                 "SELECT * FROM records WHERE tool_use_id = ? AND tool_use_id != '' "
@@ -526,8 +615,17 @@ def expand_sqlite(db, uuid_prefix, session_prefix=None, agent_prefix=None):
             thinking.append(row["content"] or "")
         else:
             texts.append(row["content"] or "")
+            for notification in task_notifications(_row_to_result(row)):
+                call = _starting_call(db, notification.get("tool_use_id"))
+                output = _task_output(db, notification.get("output_file"))
+                if call or output:
+                    result["tasks"].append({"notification": notification, "call": call, "output": output})
+                    result["rows"] += [call, output]
     result["content"] = "\n".join(texts) or None
     result["thinking"] = "\n".join(thinking) or None
+    # The rows of linked items: each once
+    seen = set()
+    result["rows"] = [r for r in result["rows"] if r and not (r["id"] in seen or seen.add(r["id"]))]
     return result, []
 
 
@@ -720,6 +818,8 @@ PROJECTS_DIR = CLAUDE_DIR / "projects"
 # Characters of an item that a listing shows, and of one part that --expand shows, without --full
 LISTING_CUT = 2000
 EXPAND_CUT = 100_000
+# Notifications of one background task that --expand shows with the call that started it, without --full
+TASK_NOTIFICATIONS_SHOWN = 10
 
 
 def main():
@@ -733,6 +833,8 @@ def main():
     parser.add_argument("--origin", metavar="ORIGIN",
                         help="Only messages of this origin: " + ", ".join(ORIGINS) + " (others as Claude Code "
                              "names them, e.g. scheduled)")
+    parser.add_argument("--status", metavar="STATUS",
+                        help="Only task notifications with this status: " + ", ".join(TASK_STATUSES))
     parser.add_argument("-i", "--ignore-case", action="store_true",
                         help="Case-insensitive search")
     parser.add_argument("-r", "--regex", action="store_true", default=True,
@@ -992,6 +1094,37 @@ def _print_expanded_result(result, full=False):
             except ValueError:
                 keys = ""
             print(f"Result details kept ({keys}): add --json to print them")
+        if tu.get("task"):
+            _print_task_of_call(tu["task"], full)
+    for task in result.get("tasks", []):
+        notification, call = task["notification"], task["call"]
+        print(f"\n--- Task {notification.get('task_id', '')} ---")
+        if call:
+            print(f"Started by {call['tool_name']} [ {_handle(call)} | {call['timestamp']} ]:\n"
+                  f"{_cut(call['content'], EXPAND_CUT, full)}")
+        _print_task_output(notification.get("output_file"), task["output"], full)
+
+
+def _print_task_of_call(task, full):
+    """Print how the background task of a tool call went: its notifications and its output."""
+    notifications = task["notifications"]
+    shown = notifications if full else notifications[-TASK_NOTIFICATIONS_SHOWN:]
+    print(" ".join(["Background task", *task["task_ids"]]) + ":")
+    if len(shown) < len(notifications):
+        print(f"[... the last {len(shown)} of {len(notifications)} notifications shown; --full shows all]")
+    for row, notification in shown:
+        print(f"[ {_handle(row)} | {row['timestamp']} ] {_notification_line(notification)}")
+        if notification.get("result"):
+            print(_cut(notification["result"], EXPAND_CUT, full))
+    _print_task_output(task["output_file"], task["output"], full)
+
+
+def _print_task_output(output_file, row, full):
+    """Print a background task's output file as the index has it (row), if it has it."""
+    if row:
+        # The row's first line is the file's name, type and size
+        body = row["content"].partition("\n")[2]
+        print(f"Task output ({output_file}):\n{_cut(body, EXPAND_CUT, full)}")
 
 
 def run_get_blob(args):
@@ -1267,6 +1400,7 @@ def run_search(args):
                 context_n=args.context,
                 agent_id=agent_id,
                 origin=args.origin,
+                status=args.status,
             )
         else:
             return search_history(
@@ -1278,6 +1412,7 @@ def run_search(args):
                 history_file=history_file,
                 agent_id=agent_id,
                 origin=args.origin,
+                status=args.status,
             )
 
     for sf in session_files:
@@ -1343,6 +1478,7 @@ def _run_search_sqlite(db, args, type_list, time_from, time_to, matcher):
         agent_id=args.agent,
         origin=args.origin,
         ignore_case=args.ignore_case,
+        status=args.status,
     )
 
     if results is None:
@@ -1380,9 +1516,72 @@ def _json_item(r):
                 item[name] = json.loads(r[key])
             except ValueError:
                 item[name] = r[key]
+    notifications = task_notifications(r)
+    if notifications:
+        item["notifications"] = notifications
     if "is_match" in r:
         item["is_match"] = r["is_match"]
     return item
+
+
+def _notification_line(n):
+    """A task notification in one line: how the task ended, its summary, an event's text.
+    Empty if it has none of these."""
+    line = n.get("summary") or n.get("text") or ""
+    if n.get("status"):
+        line = f"[{n['status']}] {line}"
+    if n.get("event"):
+        line = f"{line}: {n['event']}" if line else n["event"]
+    return line
+
+
+def _notification_text(n, call=None):
+    """A task notification as a listing shows it: the line of _notification_line; a line
+    with the task, the tool call that started it (call: that call's row, where the index
+    has it), the output file and an agent's usage; then the other fields."""
+    about = []
+    if n.get("task_id"):
+        about.append(f"task {n['task_id']}")
+    if n.get("task_type"):
+        about.append(n["task_type"])
+    if call:
+        about.append(f"started by {call['tool_name']} {_handle(call)}")
+    elif n.get("tool_use_id"):
+        about.append(f"tool call {n['tool_use_id']}")
+    if n.get("output_file"):
+        about.append(f"output file {n['output_file']}")
+    if n.get("usage"):
+        about.append(_usage_text(n["usage"]))
+    lines = [line for line in (_notification_line(n), " | ".join(about)) if line]
+    in_the_first_line = ("summary",) if n.get("summary") else ("text",)
+    for name, value in n.items():
+        if name in ("status", "event", "task_id", "task_type", "tool_use_id", "output_file", "usage",
+                    *in_the_first_line):
+            continue
+        if name == "text":
+            lines.append(value)
+        else:
+            lines.append(f"{name}:\n{value}" if "\n" in value else f"{name}: {value}")
+    return "\n".join(lines)
+
+
+def _usage_text(usage):
+    """An agent's usage as "196066 tokens, 90 tool uses, 22m 52s"."""
+    if not isinstance(usage, dict):
+        return str(usage)
+    parts = []
+    for name, value in usage.items():
+        if name == "subagent_tokens":
+            parts.append(f"{value} tokens")
+        elif name == "tool_uses":
+            parts.append(f"{value} tool uses")
+        elif name == "duration_ms":
+            seconds = value // 1000
+            parts.append(f"{seconds // 3600}h {seconds % 3600 // 60}m" if seconds >= 3600
+                         else f"{seconds // 60}m {seconds % 60}s")
+        else:
+            parts.append(f"{name} {value}")
+    return ", ".join(parts)
 
 
 def _display_results(results, args):
@@ -1414,6 +1613,16 @@ def _display_results(results, args):
 
         content = r.get("content", "") or ""
         timestamp = r.get("timestamp", "")
+
+        # A task notification is shown by its fields instead of its tags
+        notifications = task_notifications(r)
+        if notifications and args.compact:
+            # A notification without a summary (rare kinds) is shown by its fields
+            content = (f"({len(notifications)}) " if len(notifications) > 1 else "") \
+                + " | ".join(_notification_line(n) or _notification_text(n) for n in notifications)
+        elif notifications:
+            content = "\n\n".join(_notification_text(n, _starting_call(open_index(), n.get("tool_use_id")))
+                                  for n in notifications)
 
         if args.compact:
             # One line per item, whatever line breaks the text has
@@ -1868,6 +2077,100 @@ _LEAD_ORIGIN = {
 }
 
 
+# A background task (a command, an agent, a monitor) reports into the conversation with a
+# block that Claude Code writes as text, one field per line:
+#     <task-notification>
+#     <task-id>...</task-id>
+#     <tool-use-id>...</tool-use-id>      the tool call that started the task
+#     <output-file>...</output-file>
+#     <status>completed</status>          missing for an event of a task that still runs
+#     <summary>...</summary>
+#     <note>...</note>  <event>...</event>
+#     <result>...</result>                an agent's report: free text, which can hold tags
+#     <usage><subagent_tokens>1</subagent_tokens>...</usage>
+#     </task-notification>
+# A text can hold several blocks, after lines saying that this is not the user's input.
+_NOTIFICATION_OPEN = re.compile(r"^<task-notification>[ \t]*\n", re.M)
+_NOTIFICATION_CLOSE = "</task-notification>"
+_NOTIFICATION_FIELD = re.compile(r"<([a-z][a-z-]*)>")
+# An agent's report ends where its notification ends: at the closing tags after which the
+# text is over or the next notification starts. A report that quotes a notification is
+# therefore read whole, unless it quotes two in a row exactly as they stood in a text.
+_RESULT_END = re.compile(
+    r"</result>[ \t]*\n(?:<usage>[^\n]*</usage>[ \t]*\n)?</task-notification>"
+    r"(?=\s*\Z|\s*\n(?:<task-notification>|\[SYSTEM NOTIFICATION))")
+
+
+def parse_task_notifications(text):
+    """The task notifications in a message's text, in their order.
+
+    Each is a dict of the block's fields, named as its tags with "_" for "-":
+    task_id, tool_use_id, output_file, status, summary, note, event, result,
+    task_type, and whatever else a block holds. usage is a dict of numbers.
+    Lines of a block that are in no tag are joined under "text". A block that
+    the text ends in the middle of gives the fields it has.
+    """
+    found = []
+    pos = 0
+    while True:
+        opening = _NOTIFICATION_OPEN.search(text, pos)
+        if not opening:
+            return found
+        fields, pos = _notification_fields(text, opening.end())
+        if fields:
+            found.append(fields)
+
+
+def _notification_fields(text, pos):
+    """(fields, where the block ends) of the notification whose first field starts at pos."""
+    fields, loose = {}, []
+    while pos < len(text):
+        if text.startswith(_NOTIFICATION_CLOSE, pos):
+            pos += len(_NOTIFICATION_CLOSE)
+            break
+        opening = _NOTIFICATION_FIELD.match(text, pos)
+        tag = opening.group(1) if opening else None
+        closing = _RESULT_END.search(text, opening.end()) if tag == "result" else None
+        if tag and not closing:
+            # Any other field, and a report whose notification does not end as expected,
+            # ends at its closing tag at the end of a line
+            closing = re.compile(rf"</{tag}>[ \t]*(?:\n|\Z)").search(text, opening.end())
+        if closing:
+            value, pos = text[opening.end():closing.start()], closing.start() + len(f"</{tag}>")
+        elif tag == "result":
+            value, pos = text[opening.end():], len(text)  # the text ends in the middle of the report
+        else:
+            # A line in no tag
+            line_end = text.find("\n", pos)
+            line_end = len(text) if line_end < 0 else line_end
+            if text[pos:line_end].strip():
+                loose.append(text[pos:line_end].strip())
+            pos = line_end + 1
+            continue
+        fields.setdefault(tag.replace("-", "_"), _usage_numbers(value) if tag == "usage" else value.strip())
+        pos = _REST_OF_LINE.match(text, pos).end()
+    if loose:
+        fields["text"] = "\n".join(loose)
+    return fields, pos
+
+
+_REST_OF_LINE = re.compile(r"[ \t]*\n?")
+
+
+def _usage_numbers(value):
+    """A notification's usage as {name: number}; a form that is not understood as it is."""
+    pairs = (re.findall(r"<([a-z_]+)>\s*(\d+)\s*</\1>", value)
+             or re.findall(r"^\s*([a-z_]+):\s*(\d+)\s*$", value, re.M))
+    return {name: int(number) for name, number in pairs} or value
+
+
+def task_notifications(item):
+    """The parsed task notifications of a search result (a dict); [] for any other item."""
+    if item.get("origin") != "task-notification":
+        return []
+    return parse_task_notifications(item.get("content") or "")
+
+
 def blob_placeholder(kind, digest, media_type, size):
     """The text that stands for a blob: its kind, SHA-256, media type and size."""
     return f"[{kind} sha256:{digest} {media_type or 'application/octet-stream'} {size} bytes]"
@@ -2128,6 +2431,7 @@ def search_with_context(
     context_n=1,
     agent_id=None,
     origin=None,
+    status=None,
 ):
     """Search with N messages of context before/after each match.
 
@@ -2150,7 +2454,7 @@ def search_with_context(
     match_indices = set()
 
     for idx, vr in enumerate(virtual_records):
-        if not _vr_matches(vr, matcher, type_list, tool, time_from, time_to, origin):
+        if not _vr_matches(vr, matcher, type_list, tool, time_from, time_to, origin, status):
             continue
         match_indices.add(idx)
 
@@ -2184,7 +2488,7 @@ def search_with_context(
     return results
 
 
-def _vr_matches(vr, matcher, type_list, tool, time_from, time_to, origin=None):
+def _vr_matches(vr, matcher, type_list, tool, time_from, time_to, origin=None, status=None):
     """Check if virtual record matches search criteria."""
     if type_list and vr["type"] not in type_list:
         return False
@@ -2193,6 +2497,9 @@ def _vr_matches(vr, matcher, type_list, tool, time_from, time_to, origin=None):
         return False
 
     if origin and vr.get("origin") != origin:
+        return False
+
+    if status and not any(n.get("status") == status for n in task_notifications(vr)):
         return False
 
     if time_from or time_to:
@@ -2219,6 +2526,7 @@ def search_history(
     cwd=None,
     agent_id=None,
     origin=None,
+    status=None,
 ):
     """Search history with filters using virtual record types.
 
@@ -2255,6 +2563,9 @@ def search_history(
                 continue
 
             if origin and vr.get("origin") != origin:
+                continue
+
+            if status and not any(n.get("status") == status for n in task_notifications(vr)):
                 continue
 
             # Content filter

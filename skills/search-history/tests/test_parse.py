@@ -4,7 +4,8 @@ import json
 import unittest
 
 import util
-from util import PNG, assistant, image_block, queued, tool_result, tool_use, user
+from util import (NOT_USER_INPUT, PNG, assistant, image_block, notification, notified, queued, tool_result,
+                  tool_use, user)
 
 import search_history as sh
 
@@ -155,6 +156,67 @@ class UserText(unittest.TestCase):
         self.assertEqual((summary["type"], summary["legacy_type"]), ("agent_summary", "main_summary"))
         (main_summary,) = items(user(3, "This session is being continued", 0, isCompactSummary=True))
         self.assertEqual((main_summary["type"], main_summary["legacy_type"]), ("main_summary", None))
+
+
+class TaskNotifications(unittest.TestCase):
+    USAGE = "<subagent_tokens>196066</subagent_tokens><tool_uses>90</tool_uses><duration_ms>1372406</duration_ms>"
+
+    def test_fields_of_a_finished_command(self):
+        text = notification(task_id="b1", tool_use_id="toolu_1", output_file="/tmp/claude-1000/p/s/tasks/b1.output",
+                            status="completed", summary='Background command "Run the tests" completed (exit code 0)')
+        self.assertEqual(sh.parse_task_notifications(text), [{
+            "task_id": "b1", "tool_use_id": "toolu_1", "output_file": "/tmp/claude-1000/p/s/tasks/b1.output",
+            "status": "completed", "summary": 'Background command "Run the tests" completed (exit code 0)'}])
+
+    def test_several_blocks_after_the_lines_that_say_it_is_no_user_input(self):
+        text = NOT_USER_INPUT + "\n\n".join([
+            notification(task_id="m1", summary='Monitor event: "progress"', event="step 1 done\nstep 2 done"),
+            notification(task_id="m1", tool_use_id="toolu_2", status="completed",
+                         summary='Monitor "progress" stream ended', event="[stream ended]"),
+            notification(task_type="artifact-watch-lifecycle", summary="Not watching Artifact")])
+        first, second, third = sh.parse_task_notifications(text)
+        self.assertEqual(first, {"task_id": "m1", "summary": 'Monitor event: "progress"',
+                                 "event": "step 1 done\nstep 2 done"})
+        self.assertEqual((second["status"], second["tool_use_id"]), ("completed", "toolu_2"))
+        self.assertEqual(third, {"task_type": "artifact-watch-lifecycle", "summary": "Not watching Artifact"})
+
+    def test_agent_report_that_quotes_a_notification_is_read_whole(self):
+        quoted = notification(task_id="QUOTED", status="failed", summary="inner", result="inner report\n",
+                              usage="<subagent_tokens>1</subagent_tokens>")
+        report = f"The log shows this:\n{quoted}\nand then nothing more."
+        text = "\n\n".join([
+            notification(task_id="a1", tool_use_id="toolu_3", status="completed", summary='Agent "Check" completed',
+                         note="The same task-id\nmay notify again.", result=report + "\n", usage=self.USAGE),
+            notification(task_id="b2", status="killed", summary="stopped")])
+        first, second = sh.parse_task_notifications(text)
+        self.assertEqual(first["result"], report)
+        self.assertEqual((first["task_id"], first["status"], first["note"]),
+                         ("a1", "completed", "The same task-id\nmay notify again."))
+        self.assertEqual(first["usage"], {"subagent_tokens": 196066, "tool_uses": 90, "duration_ms": 1372406})
+        self.assertEqual(second, {"task_id": "b2", "status": "killed", "summary": "stopped"})
+
+    def test_lines_in_no_tag_and_a_block_that_is_cut_off(self):
+        text = ("<task-notification>\n<task-type>artifact-auto-react</task-type>\n<summary>2 paused</summary>\n"
+                "The interrupt paused them.\n<marker/>\n</task-notification>")
+        self.assertEqual(sh.parse_task_notifications(text), [
+            {"task_type": "artifact-auto-react", "summary": "2 paused",
+             "text": "The interrupt paused them.\n<marker/>"}])
+        self.assertEqual(sh.parse_task_notifications("<task-notification>\n<task-id>b1</task-id>"), [{"task_id": "b1"}])
+        self.assertEqual(sh.parse_task_notifications("<task-notification>\n<task-id>a1</task-id>\n<result>half a rep"),
+                         [{"task_id": "a1", "result": "half a rep"}])
+        self.assertEqual(sh.parse_task_notifications("the tag <task-notification> in a sentence"), [])
+
+    def test_only_a_notification_is_read_as_one(self):
+        block = notification(task_id="b1", status="failed", summary="it failed")
+        (delivered,) = items(notified(1, block, 0))
+        self.assertEqual((delivered["type"], delivered["origin"]), ("main_meta_text", "task-notification"))
+        self.assertEqual(sh.task_notifications(delivered)[0]["status"], "failed")
+        # Without a stated origin the leading tag tells
+        (old,) = items(user(2, block, 1))
+        self.assertEqual((old["origin"], len(sh.task_notifications(old))), ("task-notification", 1))
+        # What the user pasted is the user's text
+        (pasted,) = items(user(3, "what is this?\n" + block, 2, origin={"kind": "human"}))
+        self.assertEqual((pasted["type"], sh.task_notifications(pasted)), ("main_user_text", []))
 
 
 class AssistantRecords(unittest.TestCase):

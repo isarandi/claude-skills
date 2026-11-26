@@ -8,7 +8,7 @@ allowed-tools: Bash
 
 Search through conversation history to recover code, commands, or context that was lost to compaction.
 
-Searches read an SQLite index that a background daemon keeps up to date within seconds, so speed is not a concern. The index is also the archive: it keeps sessions, subagent transcripts, tool outputs and file snapshots after Claude Code has deleted their files, and searches cover them the same way. Scope searches appropriately for relevance:
+Searches read an SQLite index that a background daemon keeps up to date within seconds, so speed is not a concern. The index is also the archive: it keeps sessions, subagent transcripts, tool outputs, the output of background commands and file snapshots after Claude Code has deleted their files, and searches cover them the same way. Scope searches appropriately for relevance:
 - Something from earlier in this session (before compaction): search current session only (default)
 - Something from a prior session in same project: use `--all-sessions`
 - User forgot where something was discussed: search all projects with `--all-projects`
@@ -131,6 +131,27 @@ search_history.py --expand ae6a59bd:def456abc789 --json
 
 File snapshots (workflow 4) give whole earlier versions directly, where they exist.
 
+### 7. See how a background task went
+
+A background task (a command started with `run_in_background`, an agent, a monitor) reports with task notifications. The index links each notification to the tool call that started the task, and keeps the file that a background command wrote its output to.
+
+```bash
+# The task notifications of this session, one line each: status and summary
+search_history.py --origin task-notification -c
+
+# Only the tasks that failed
+search_history.py --status failed
+
+# The call that started a task: its input, then the task's notifications and its output
+search_history.py --expand ae6a59bd:def456abc789
+
+# A notification: the text as delivered, then the call that started the task and the task's output
+search_history.py --expand ae6a59bd:345abc678def
+
+# Search the output of background commands
+search_history.py -t tool_file "Traceback" --all-sessions
+```
+
 ## Usage
 
 ```bash
@@ -170,6 +191,10 @@ search_history.py -t '*_tool_output' --tool Edit "error"
 search_history.py --origin human "deadline"            # typed by the user
 search_history.py --origin agent -t main_meta_text     # sent by another agent or session
 search_history.py --origin task-notification --last 5
+
+# Filter task notifications by how the task ended: completed, failed, killed, stopped
+search_history.py --status failed
+search_history.py --status failed -t agent_input_text --all-sessions   # tasks that agents started
 
 # Case-insensitive search (-i)
 search_history.py -i "error"                   # Matches ERROR, Error, error
@@ -235,7 +260,7 @@ These types are searched only when `-t` names them:
 ```bash
 search_history.py -t memory "style" --all-projects      # memory notes; an edited note keeps its earlier versions
 search_history.py -t prompt_history "deploy" --all-projects  # what was typed at the prompt, with pasted texts
-search_history.py -t tool_file "Quarterly" --all-sessions    # files tools saved: artifact pages, fetched PDFs (name, type, size), task outputs
+search_history.py -t tool_file "Quarterly" --all-sessions    # files tools saved: artifact pages, fetched PDFs (name, type, size), and the output files of background commands (<task id>.output)
 search_history.py -t subagent_meta "Explore" --all-sessions  # subagent meta files
 search_history.py -t plan "migration" --all-projects    # plan files
 ```
@@ -276,6 +301,15 @@ drwxr-xr-x 3 user user 4096 Dec 23 10:30 .
 
 The header holds the record's handle (`session:record` or `session:agent:record`), the local time and the type. The type is followed by the tool's name, or by the origin of a message that the user did not type (`main_meta_text:agent`, `main_meta_text:task-notification`).
 
+A task notification is shown by its fields, not as the `<task-notification>` block that Claude Code wrote: the status and the summary, then the task, the call that started it (a handle for `--expand`) and the output file, then a note or an agent's report if there is one. Search terms match the block as written, so `'<status>failed'` or a task id works as a term.
+
+```
+$ search_history.py --origin task-notification --last 1
+== [ ae6a59bd:345abc678def | 2025-12-23 10:40:03 | main_meta_text:task-notification ] ==
+[completed] Background command "Run the tests" completed (exit code 0)
+task b7k2m9x4q | started by Bash ae6a59bd:def456abc789 | output file /tmp/claude-1000/-home-user-proj/ae6a59bd-.../tasks/b7k2m9x4q.output
+```
+
 ### Compact output (-c)
 
 ```
@@ -284,6 +318,7 @@ $ search_history.py -c --last 5
 [ ae6a59bd:def456abc789 | 2025-12-23 10:31:00 | main_tool_input:Bash      ] ls -la src/
 [ ae6a59bd:789abc012def | 2025-12-23 10:31:05 | main_tool_output:Bash     ] total 24 drwxr-xr-x 3 user user 4096...
 [ ae6a59bd:012def345abc | 2025-12-23 10:32:00 | main_user_text            ] now add the tests
+[ ae6a59bd:345abc678def | 2025-12-23 10:40:03 | main_meta_text:task-notification ] [completed] Background command "Run the tests" completed (exit code 0)
 ```
 
 ### Expanded output (--expand)
@@ -309,9 +344,26 @@ drwxr-xr-x 3 user user 4096 Dec 23 10:30 .
 
 `--expand` takes the handle as a listing prints it. The record's ID alone, or a prefix of it, also works as long as it names one record. Each part is printed in full up to 100,000 characters; `--full` lifts that limit too.
 
+A call that started a background task is followed by how the task went: its notifications (the last 10; all with `--full`), an agent's report, and the output file of a background command:
+
+```
+--- Tool: Bash ---
+Input:
+make test
+Output:
+Command running in background with ID: b7k2m9x4q. Output is being written to: ...
+Background task b7k2m9x4q:
+[ ae6a59bd:345abc678def | 2025-12-23 10:40:03 ] [completed] Background command "Run the tests" completed (exit code 0)
+Task output (/tmp/claude-1000/-home-user-proj/ae6a59bd-.../tasks/b7k2m9x4q.output):
+collected 12 items
+12 passed
+```
+
+Expanding the notification gives the same link from the other side: the text as Claude Code delivered it, then the call that started the task and the task's output.
+
 ### JSON output (--json)
 
-With `--json`, a search or `--expand` prints one JSON object per item, in full: `uuid`, `session_id`, `agent_id`, `timestamp` (local), `type`, `tool_name`, `tool_use_id`, `origin`, `model`, `content`, and where present `input` (a tool call's exact input), `result` (an edit's `originalFile`, `structuredPatch` and related fields) and `is_error`.
+With `--json`, a search or `--expand` prints one JSON object per item, in full: `uuid`, `session_id`, `agent_id`, `timestamp` (local), `type`, `tool_name`, `tool_use_id`, `origin`, `model`, `content`, and where present `input` (a tool call's exact input), `result` (an edit's `originalFile`, `structuredPatch` and related fields), `is_error`, and `notifications` (the fields of each task notification in the text: `task_id`, `tool_use_id`, `status`, `summary`, `output_file`, `note`, `event`, `result`, `usage`; `content` holds the block as written).
 
 ## File Snapshots
 
@@ -415,6 +467,7 @@ Without a session, the ID is looked for in the current session first and then in
 | `-t, --type` | Record type pattern (supports `*` wildcard, see below) |
 | `--tool NAME` | Filter by tool: `Bash`, `Read`, `Write`, `Edit`, `Grep`, `Glob`, `Agent`, ... |
 | `--origin ORIGIN` | Filter messages by origin: `human`, `agent`, `coordinator`, `task-notification` |
+| `--status STATUS` | Only task notifications with this status: `completed`, `failed`, `killed`, `stopped` |
 | `--first N` | Return first N results |
 | `--last N` | Return last N results |
 | `--after TIME` | After time (local): `10:30`, `12-23 10:30`, `2025-12-23 10:30:00` |
@@ -430,7 +483,7 @@ Without a session, the ID is looked for in the current session first and then in
 **Record types (`-t`):**
 - Main: `main_user_text` (typed by the user, also while Claude was working), `main_meta_text` (messages from agents, task notifications, reminders, skill texts), `main_assistant_text`, `main_assistant_thinking`, `main_tool_input`, `main_tool_output`, `main_summary`
 - Agent: `agent_input_text` (the prompt and messages sent to the agent), `agent_meta_text`, `agent_assistant_text`, `agent_assistant_thinking`, `agent_tool_input`, `agent_tool_output`, `agent_summary`
-- Files (only with `-t`): `memory`, `prompt_history`, `tool_file`, `subagent_meta`, `plan`, `paste`
+- Files (only with `-t`): `memory`, `prompt_history`, `tool_file` (files that tools saved, and the output files of background commands), `subagent_meta`, `plan`, `paste`
 - Wildcards: `main_*`, `agent_*`, `*_text`, `*_tool_*`, `*_assistant_*`
 - Without `-t`: the main types; with `--agent` also the agent types
 
@@ -462,4 +515,4 @@ The session and project options above also select which sessions' snapshots are 
 
 ## Without the Index
 
-If the daemon is not installed, or its index has an older format, searches read the transcript files under `~/.claude/projects/` directly. This is slower, covers only what is still on disk, and has no file types, images or snapshots of other sessions. `~/.claude/skills/search-history/install.sh` installs the daemon.
+If the daemon is not installed, or its index has an older format, searches read the transcript files under `~/.claude/projects/` directly. This is slower, covers only what is still on disk, and has no file types, images or snapshots of other sessions. Task notifications are still shown by their fields and `--status` works, but nothing links a call to its task or to the task's output. `~/.claude/skills/search-history/install.sh` installs the daemon.

@@ -9,8 +9,8 @@ import sys
 import unittest
 
 import util
-from util import (PNG, SESSION, assistant, image_block, queued, tool_result, tool_use, uid, user,
-                  write_jsonl)
+from util import (NOT_USER_INPUT, PNG, SESSION, assistant, image_block, notification, notified, queued,
+                  tool_result, tool_use, uid, user, write_jsonl)
 
 from test_indexer import IndexerCase
 
@@ -187,6 +187,140 @@ class FromTheIndexAlone(CliCase):
         self.assertNotIn("also check", earlier)
         self.assertIn("| 2026-01-15 21:01:00 |",
                       self.text("--snapshots", "-c", "--session", SESSION[:8], tz="Asia/Tokyo"))
+
+
+class BackgroundTasks(CliCase):
+    """Task notifications: shown by their fields, filtered by status, and linked with the
+    call that started the task and with the task's output."""
+    COMMAND = "make test 2>&1 | tail -20"
+    SUMMARY = 'Background command "Run the tests" completed (exit code 0)'
+    REPORT = "Reviewed three files.\nNo findings."
+
+    def setUp(self):
+        super().setUp()
+        self.output = self.tasks / "b1.output"
+        self.tasks.mkdir(parents=True)
+        self.output.write_text("collected 12 items\n12 passed\n")
+        util.old(self.output)
+        usage = "<subagent_tokens>5000</subagent_tokens><tool_uses>7</tool_uses><duration_ms>61000</duration_ms>"
+        write_jsonl(self.main, [
+            assistant(40, [tool_use("t7", "Bash", {"command": self.COMMAND, "run_in_background": True}),
+                           tool_use("t8", "Agent", {"description": "Review", "prompt": "review the change"})], 20),
+            user(41, [tool_result("t7", "Command running in background with ID: b1."),
+                      tool_result("t8", "Async agent launched.")], 20),
+            notified(42, notification(task_id="b1", summary='Monitor event: "tests"', event="collected 12 items"), 21),
+            notified(43, notification(task_id="b1", tool_use_id="t7", output_file=self.output, status="completed",
+                                      summary=self.SUMMARY), 22),
+            notified(44, NOT_USER_INPUT + notification(
+                task_id="a9", tool_use_id="t8", status="failed", summary='Agent "Review" failed: API error',
+                note="It can be resumed.", result=self.REPORT + "\n", usage=usage), 23),
+        ], mode="a")
+        self.index()
+        self.close()
+        self.call = f"{SESSION[:8]}:{uid(40)[:12]}"
+
+    def test_listings_show_the_fields(self):
+        compact = self.text("-c", "--session", SESSION[:8], "--origin", "task-notification")
+        self.assertEqual([line.split(" ] ", 1)[1] for line in compact.splitlines()], [
+            'Monitor event: "tests": collected 12 items',
+            "[completed] " + self.SUMMARY,
+            '[failed] Agent "Review" failed: API error'])
+        self.assertIn("main_meta_text:task-notification ]", compact)
+        full = self.text("--session", SESSION[:8], "--origin", "task-notification")
+        self.assertIn(f"[completed] {self.SUMMARY}\n"
+                      f"task b1 | started by Bash {self.call} | output file {self.output}\n", full)
+        self.assertIn('[failed] Agent "Review" failed: API error\n'
+                      f"task a9 | started by Agent {self.call} | 5000 tokens, 7 tool uses, 1m 1s\n"
+                      "note: It can be resumed.\n"
+                      f"result:\n{self.REPORT}\n", full)
+        self.assertNotIn("<task-id>", full)
+        self.assertNotIn("NOT USER INPUT", full)
+        # The search is over the text as Claude Code wrote it
+        self.assertEqual(len(self.text("-c", "--session", SESSION[:8], "-L", "<task-id>a9</task-id>").splitlines()), 1)
+
+    def test_status_filter(self):
+        failed = self.text("-c", "--session", SESSION[:8], "--status", "failed")
+        self.assertEqual(len(failed.splitlines()), 1)
+        self.assertIn("API error", failed)
+        self.assertIn(self.SUMMARY, self.text("-c", "--all-projects", "--status", "completed"))
+        self.assertEqual(self.text("--all-projects", "--status", "killed"), "No results found\n")
+
+    def test_expanding_the_call_shows_how_its_task_went(self):
+        out = self.text("--expand", self.call)
+        self.assertIn("Output:\nCommand running in background with ID: b1.\n"
+                      "Background task b1:\n"
+                      f"[ {SESSION[:8]}:{uid(42)[:12]} | 2026-01-15 12:21:00 ] "
+                      'Monitor event: "tests": collected 12 items\n'
+                      f"[ {SESSION[:8]}:{uid(43)[:12]} | 2026-01-15 12:22:00 ] [completed] {self.SUMMARY}\n"
+                      f"Task output ({self.output}):\ncollected 12 items\n12 passed\n", out)
+        self.assertIn("Output:\nAsync agent launched.\n"
+                      "Background task a9:\n"
+                      f"[ {SESSION[:8]}:{uid(44)[:12]} | 2026-01-15 12:23:00 ] "
+                      '[failed] Agent "Review" failed: API error\n'
+                      f"{self.REPORT}\n", out)
+        rows = [json.loads(line) for line in self.text("--expand", self.call, "--json").splitlines()]
+        self.assertEqual([row["type"] for row in rows],
+                         ["main_tool_input", "main_tool_input", "main_tool_output", "main_meta_text",
+                          "main_meta_text", "tool_file", "main_tool_output", "main_meta_text"])
+
+    def test_resumed_agent_each_call_shows_its_own_stretch(self):
+        waiting = notification(task_id="a9", status="completed", summary='Agent "Review" is waiting on its own work',
+                               result="No report yet.\n")
+        write_jsonl(self.main, [
+            assistant(50, [tool_use("t9", "SendMessage", {"to": "a9", "message": "go on"})], 30),
+            user(51, [tool_result("t9", "Resuming agent a9")], 30),
+            notified(52, waiting, 31),
+            notified(53, notification(task_id="a9", tool_use_id="t9", status="completed",
+                                      summary='Agent "Review" finished', result="All three files are fine.\n"), 32),
+        ], mode="a")
+        self.index()
+        self.close()
+        first = self.text("--expand", self.call)
+        self.assertIn("API error", first)
+        self.assertNotIn("waiting on its own work", first)
+        self.assertNotIn("All three files are fine.", first)
+        resumed = self.text("--expand", f"{SESSION[:8]}:{uid(50)[:12]}")
+        self.assertIn("Output:\nResuming agent a9\n"
+                      "Background task a9:\n"
+                      f'[ {SESSION[:8]}:{uid(52)[:12]} | 2026-01-15 12:31:00 ] [completed] Agent "Review" is waiting '
+                      "on its own work\nNo report yet.\n"
+                      f'[ {SESSION[:8]}:{uid(53)[:12]} | 2026-01-15 12:32:00 ] [completed] Agent "Review" finished\n'
+                      "All three files are fine.\n", resumed)
+        self.assertNotIn("API error", resumed)
+
+    def test_expanding_the_notification_shows_what_started_the_task(self):
+        out = self.text("--expand", f"{SESSION[:8]}:{uid(43)[:12]}")
+        self.assertIn("--- Content ---\n<task-notification>\n<task-id>b1</task-id>", out)  # as written
+        self.assertIn(f"--- Task b1 ---\nStarted by Bash [ {self.call} | 2026-01-15 12:20:00 ]:\n{self.COMMAND}\n"
+                      f"Task output ({self.output}):\ncollected 12 items\n12 passed\n", out)
+
+    def test_json_has_the_text_and_its_fields(self):
+        (item,) = [json.loads(line) for line in self.text(
+            "--session", SESSION[:8], "--status", "failed", "--json").splitlines()]
+        self.assertTrue(item["content"].startswith(NOT_USER_INPUT + "<task-notification>\n<task-id>a9</task-id>"))
+        self.assertEqual(item["notifications"], [{
+            "task_id": "a9", "tool_use_id": "t8", "status": "failed", "summary": 'Agent "Review" failed: API error',
+            "note": "It can be resumed.", "result": self.REPORT,
+            "usage": {"subagent_tokens": 5000, "tool_uses": 7, "duration_ms": 61000}}])
+        (typed,) = [json.loads(line) for line in self.text(
+            "--session", SESSION[:8], "-t", "main_user_text", "--json", "flaky").splitlines()]
+        self.assertNotIn("notifications", typed)
+
+    def test_everything_is_in_the_index_after_the_files_are_gone(self):
+        self.forget_files()
+        shutil.rmtree(self.tmp_dir)
+        self.assertIn(f"Task output ({self.output}):\ncollected 12 items\n12 passed\n",
+                      self.text("--expand", self.call))
+        found = self.text("-c", "--session", SESSION[:8], "-t", "tool_file", "12 passed")
+        self.assertIn("tool_file:b1.output", found)
+
+    def test_without_an_index_the_fields_come_from_the_transcripts(self):
+        missing = os.path.join(self.tmp.name, "no-index.db")
+        failed = self.text("-c", "--session", SESSION[:8], "--status", "failed", db=missing)
+        self.assertEqual(len(failed.splitlines()), 1)
+        self.assertIn('[failed] Agent "Review" failed: API error', failed)
+        full = self.text("--session", SESSION[:8], "--status", "completed", db=missing)
+        self.assertIn(f"task b1 | tool call t7 | output file {self.output}\n", full)
 
 
 class WithTheFiles(CliCase):

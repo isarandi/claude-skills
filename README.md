@@ -39,6 +39,8 @@ The index holds:
 - for edits, the tool's own record of the change (`originalFile`, `structuredPatch`), so that a file can be rebuilt from its edits;
 - images and other binary content, each stored once under its SHA-256, with a placeholder in the text;
 - the other files under `<session>/tool-results/` (artifact pages, fetched PDFs), subagent meta files, memory notes and plans with their earlier versions, the prompt history (`history.jsonl`) with its pasted texts;
+- the notifications of background tasks (commands, agents, monitors), parsed into their fields and linked to the tool call that started the task;
+- the output files of background commands, which Claude Code keeps only in its temporary directory (`/tmp/claude-<uid>/<project>/<session>/tasks/`, or below `CLAUDE_CODE_TMPDIR`);
 - the file snapshots of `~/.claude/file-history/`, with the path of the file each one is a version of.
 
 Nothing is removed from the index when Claude Code deletes a file, so the index is the archive of what Claude Code's cleanup takes away. Times are stored in UTC and shown in the local time of the machine that runs the search. The database is per machine and has no second copy unless you make one: it belongs in your backup.
@@ -53,7 +55,7 @@ launchctl print gui/$(id -u)/local.claude-history-indexer    # macOS
 
 The daemon indexes the existing history on its first start and then follows changes. On Linux it uses inotify for transcripts and snapshots, so they are indexed as they are written. A transcript that changed is read whole again each time, and the rows that exist are skipped: Claude Code also rewrites these files, so the indexer does not trust a stored position in them (a pass over a 2.4 GB transcript takes about 2 s of CPU time, because the large request records are skipped unparsed). The other files are picked up by a full rescan every two minutes, which also serves as a safety net. The unit runs it at nice 19 and in the idle I/O class, limited to 1 GB of memory and 10 % of one CPU. macOS has no inotify, so there the daemon rescans the transcripts every 5 seconds. A rescan only checks modification times and costs a few milliseconds when nothing changed. The launchd agent runs it as a background process at nice 19 with low-priority I/O, and logs to `~/Library/Logs/claude-history-indexer.log`.
 
-An index written by an earlier version is migrated in place when the new daemon first starts (the format number is in the database's `user_version`; this version writes format 2). The migration keeps all rows, including those of sessions whose files are gone, parses the transcripts still on disk again to complete them, and ends with a `VACUUM`. It needs free disk space of about the size of the database and takes a few minutes under the unit's CPU limit; an interrupted migration is resumed by the next start. Until it has finished, searches read the transcript files. Make a copy of the database first if it holds sessions that exist nowhere else. To run the migration by hand, without the CPU limit:
+An index written by an earlier version is migrated in place when the new daemon first starts (the format number is in the database's `user_version`; this version writes format 3). The migration keeps all rows, including those of sessions whose files are gone. From format 1 it parses the transcripts still on disk again to complete them and ends with a `VACUUM`; this needs free disk space of about the size of the database and takes a few minutes under the unit's CPU limit. From format 2 it reads the task notifications out of the texts that the index holds, which takes seconds. An interrupted migration is resumed by the next start. Until it has finished, searches read the transcript files. Make a copy of the database first if it holds sessions that exist nowhere else. To run the migration by hand, without the CPU limit:
 
 ```bash
 systemctl --user stop claude-history-indexer.service
@@ -106,6 +108,7 @@ $H --expand ae6a59bd:abc123def456            # one record in full
 $H term --all-sessions                       # all sessions of this project
 $H term --all-projects                       # all projects
 $H -t main_user_text --origin human deadline # what the user typed
+$H --status failed                           # background tasks that failed
 $H --snapshots config.py                     # earlier versions of a file
 $H --get-snapshot 7f3519@v2 -o old.py
 $H src/config.py -t '*_tool_input' --tool Edit --json   # the edits of a file, exact

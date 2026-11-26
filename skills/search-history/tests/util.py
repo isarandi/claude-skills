@@ -72,6 +72,25 @@ def queued(n, prompt, minute, origin="human", **extra):
     return base(n, "attachment", minute, attachment=attachment)
 
 
+# What Claude Code puts before a task notification that it delivers to an agent
+NOT_USER_INPUT = ("[SYSTEM NOTIFICATION - NOT USER INPUT]\n"
+                  "This is an automated background-task event, NOT a message from the user.\n\n")
+
+
+def notification(**fields):
+    """A <task-notification> block as Claude Code writes it. Field names with "_" for "-"."""
+    lines = ["<task-notification>"]
+    for name, value in fields.items():
+        tag = name.replace("_", "-")
+        lines.append(f"<{tag}>{value}</{tag}>")
+    return "\n".join(lines + ["</task-notification>"])
+
+
+def notified(n, text, minute, **extra):
+    """A task notification delivered to the main conversation."""
+    return queued(n, text, minute, origin="task-notification", commandMode="task-notification", **extra)
+
+
 def write_jsonl(path, records, mode="w"):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, mode) as f:
